@@ -1,0 +1,12 @@
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+out/
+cache/
+broadcast/
+.env*
+!.env.example
+.kanis/
+playwright-report/
+test-results/
