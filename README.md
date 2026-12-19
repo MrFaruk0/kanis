@@ -2,9 +2,11 @@
 
 Kaniş, Erciyes Tekir kayak paketi için ortak alım havuzu ve ters açık artırma prototipi. Alıcı tavan tutarı zincirde kilitler. Esnaf ajanları teminat karşılığında daha düşük fiyatlar teklif eder. Alıcı fiyat farkını çekebilir. Kazanan esnaf siparişi teslim ederken alıcının imzaladığı QR kuponuyla tahsilat yapar.
 
+[Canlı tarayıcı provası](https://kanis-one.vercel.app)
+
 ## Yerel zincir provası
 
-51 alıcı 16 sharda dağıldı. Açık artırma 710 TL’de kapandı. Fiyat farkı iade edildi ve imzalı kupon tahsil edildi.
+Anvil üzerinde 50 ayrı alıcıyla katılım, ters açık artırma, fiyat farkı iadesi ve imzalı kupon tahsilatı doğrulandı. Kazanan fiyat esnaf işlemlerinin zincire alınma sırasına bağlıdır.
 
 ## Çalıştır
 
