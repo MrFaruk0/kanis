@@ -1,0 +1,69 @@
+[
+  {
+    "id": "kultepe",
+    "seconds": 9,
+    "lines": [
+      "Kültepe’de tüccarlar anlaşmalarını kil tabletlere yazardı.",
+      "Kaniş, Kayseri’nin bu eski ticaret geleneğinden doğuyor."
+    ]
+  },
+  {
+    "id": "erciyes",
+    "seconds": 8,
+    "lines": [
+      "Bugün sahne Erciyes.",
+      "Aynı kayak paketini onlarca kişi birlikte alsa, esnaf nasıl bir fiyat verirdi?"
+    ]
+  },
+  {
+    "id": "pool",
+    "seconds": 11,
+    "lines": [
+      "Alıcılar günlük kayak ve ekipman paketi için aynı havuza katılır.",
+      "Herkes bin liralık tavan tutarı ayırır. Yeterli talep oluşunca pazarlık açılır."
+    ]
+  },
+  {
+    "id": "auction",
+    "seconds": 15,
+    "lines": [
+      "Bu defa fiyatı satıcılar aşağı çeker.",
+      "Üç yerel esnaf aynı grup siparişi için yarışır. Esnaf kendi fiyat tabanını ve indirim adımını belirler.",
+      "Yirmi saniyenin sonunda en düşük teklif kazanır."
+    ]
+  },
+  {
+    "id": "price",
+    "seconds": 8,
+    "lines": [
+      "Bu provada paket, bin liradan yedi yüz on liraya indi.",
+      "Alıcı başına iki yüz doksan lira fark."
+    ]
+  },
+  {
+    "id": "pos",
+    "seconds": 14,
+    "lines": [
+      "Alıcı fiyat farkını geri alır ve kayak kuponunu oluşturur.",
+      "Teslimatta kuponu kasada gösterir. Kazanan esnaf, tek kullanımlık karekodla siparişi tahsil eder.",
+      "Kullanılan kupon ikinci kez ödeme açmaz."
+    ]
+  },
+  {
+    "id": "telemetry",
+    "seconds": 17,
+    "lines": [
+      "Demo ekranında elli bir alıcının on altı ayrı sayaç bölümüne nasıl dağıldığını görüyoruz.",
+      "Telemetri, katılımları ve teklifleri aynı akışta izlemeyi sağlıyor.",
+      "Yerel zincir testinde ise imzalı kupon ve fiyat farkı iadesi gerçek işlemlerle tamamlandı."
+    ]
+  },
+  {
+    "id": "close",
+    "seconds": 8,
+    "lines": [
+      "Kaniş. Erciyes’te birlikte al, daha iyi fiyatı yakala.",
+      "Canlı provada kendi pazarlığını başlat."
+    ]
+  }
+]

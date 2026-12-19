@@ -1,0 +1,16 @@
+{
+  "name": "kanis-film",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "capture": "node capture.mjs",
+    "narrate": "node --env-file=../.env.local narrate.mjs",
+    "render": "remotion render src/index.jsx Kanis --public-dir=../.kanis/video/media --codec=h264 --crf=18 --pixel-format=yuv420p --concurrency=4 --log=warn"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.550",
+    "remotion": "4.0.550",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}
