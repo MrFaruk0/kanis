@@ -67,6 +67,7 @@ try {
   await expect(page.getByText("51 / 20 alıcı")).toBeVisible();
   await pause(3800);
   marks.poolEnd = now();
+  await pause(1800);
 
   marks.auction = now();
   await pause(900);
@@ -75,6 +76,7 @@ try {
   await expect(page.getByText("710 TL", { exact: true }).first()).toBeVisible();
   await pause(1200);
   marks.auctionEnd = now();
+  await pause(1800);
 
   await click("Esnaf & POS");
   await scroll(".pos-layout", 32);
@@ -91,6 +93,7 @@ try {
   await expect(button("Ödeme tamamlandı")).toBeDisabled();
   await pause(3400);
   marks.posEnd = now();
+  await pause(1800);
 
   await click("Monad Telemetri");
   await scroll(".telemetry-layout", 30);
@@ -105,6 +108,7 @@ try {
   await writeFile(new URL("stats.json", media), JSON.stringify({ buyers: 51, shards: counts }));
   await pause(8200);
   marks.telemetryEnd = now();
+  await pause(1800);
 
   const recording = page.video();
   await context.close();

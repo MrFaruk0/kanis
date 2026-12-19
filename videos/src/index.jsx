@@ -103,8 +103,7 @@ function Price() {
     ? "M " + x(index) + " " + y(price)
     : line + " H " + x(index) + " V " + y(price), "");
   const reveal = interpolate(frame, [12, 87], [0, 970], ease);
-  const visiblePrice = Math.round(interpolate(frame, [14, 82], [1000, 710], ease));
-  const renderPrice = visiblePrice.toLocaleString("tr-TR");
+  const renderPrice = bidPrices.at(-1).toLocaleString("tr-TR");
 
   return <AbsoluteFill className="price-scene">
     <Brand context="TARAYICI PROVASI / SONUÇ" />
