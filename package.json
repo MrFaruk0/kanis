@@ -2,6 +2,7 @@
   "name": "kanis",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "engines": {
     "node": ">=22"
   },
@@ -9,7 +10,10 @@
     "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
-    "typecheck": "next typegen && tsc --noEmit"
+    "typecheck": "next typegen && tsc --noEmit",
+    "contract:build": "node scripts/forge.mjs build",
+    "contract:test": "node scripts/forge.mjs test",
+    "abi": "tsx scripts/sync-abi.ts"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "5.3.1",
