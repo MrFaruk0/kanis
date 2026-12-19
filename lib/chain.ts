@@ -1,80 +1,59 @@
-import { defineChain, getAddress, isAddress, isHex, type Address, type Hex } from "viem";
+import {
+  createPublicClient, createWalletClient, defineChain, encodeFunctionData, http,
+  type Address, type ContractFunctionArgs, type ContractFunctionName, type EncodeFunctionDataParameters,
+  type LocalAccount,
+} from "viem";
+import { monadTestnet } from "viem/chains";
+import { marketAbi } from "./market-abi";
 
+export { monadTestnet };
 export const localChain = defineChain({
   id: 31337,
-  name: "Yerel EVM",
-  nativeCurrency: { name: "MON", symbol: "MON", decimals: 18 },
+  name: "Kaniş Local EVM",
+  nativeCurrency: { name: "Local test MON", symbol: "MON", decimals: 18 },
   rpcUrls: { default: { http: ["http://127.0.0.1:8545"] } },
+  testnet: true,
 });
 
-export const testnetChain = defineChain({
-  id: 10143,
-  name: "Monad Testnet",
-  nativeCurrency: { name: "Test MON", symbol: "MON", decimals: 18 },
-  rpcUrls: { default: { http: ["https://testnet-rpc.monad.xyz"] } },
-  blockExplorers: { default: { name: "MonadScan", url: "https://testnet.monadscan.com" } },
-});
+export const monadRpc = "https://testnet-rpc.monad.xyz";
+const scale = process.env.NEXT_PUBLIC_KANIS_WEI_PER_TL;
+export const defaultWeiPerTl = 10_000_000_000_000n;
+export const weiPerTl = scale && /^[1-9]\d{0,15}$/.test(scale) ? BigInt(scale) : defaultWeiPerTl;
+export const fromTl = (value: number) => BigInt(value) * weiPerTl;
+export const toTl = (value: bigint) => Number(value) / Number(weiPerTl);
 
-export type ChainConfig = {
-  mode: "local" | "testnet";
-  rpc: string;
-  contract: Address;
-  deal: string;
-  fromBlock: string;
-  weiPerTl: string;
-  merchants: readonly Address[];
-  buyer?: Address;
-};
-
-export function testnetConfig(): ChainConfig | null {
-  const contract = process.env.NEXT_PUBLIC_KANIS_CONTRACT;
-  const deal = process.env.NEXT_PUBLIC_KANIS_DEAL;
-  const fromBlock = process.env.NEXT_PUBLIC_KANIS_FROM_BLOCK;
-  const weiPerTl = process.env.NEXT_PUBLIC_KANIS_WEI_PER_TL ?? "1000000000000";
-  if (!contract || !isAddress(contract) || !deal || !/^[1-9]\d*$/.test(deal) ||
-      !fromBlock || !/^\d+$/.test(fromBlock) || !/^[1-9]\d*$/.test(weiPerTl)) return null;
-  return {
-    mode: "testnet",
-    rpc: process.env.NEXT_PUBLIC_KANIS_RPC || testnetChain.rpcUrls.default.http[0],
-    contract: getAddress(contract), deal, fromBlock, weiPerTl,
-    merchants: (process.env.NEXT_PUBLIC_KANIS_MERCHANTS ?? "").split(",")
-      .map((value) => value.trim()).filter((value) => isAddress(value)).map((value) => getAddress(value)),
-  };
+export function makeClient(mode: "local" | "testnet", rpc?: string) {
+  const chain = mode === "local" ? localChain : monadTestnet;
+  const url = rpc ?? (mode === "local" ? localChain.rpcUrls.default.http[0] : monadRpc);
+  return createPublicClient({ chain, transport: http(url, { timeout: 8000, retryCount: 1 }), pollingInterval: 400 });
 }
 
-export function voucherData(config: ChainConfig, buyer: Address, nonce: bigint) {
-  return {
-    domain: {
-      name: "KanisMarket", version: "1", verifyingContract: config.contract,
-      chainId: config.mode === "local" ? localChain.id : testnetChain.id,
-    },
-    types: {
-      Voucher: [
-        { name: "dealId", type: "uint256" },
-        { name: "buyer", type: "address" },
-        { name: "nonce", type: "uint256" },
-      ],
-    },
-    primaryType: "Voucher",
-    message: { dealId: BigInt(config.deal), buyer, nonce },
-  } as const;
-}
+type MarketClient = ReturnType<typeof makeClient>;
+type MutableName = ContractFunctionName<typeof marketAbi, "nonpayable" | "payable">;
 
-export function packVoucher(config: ChainConfig, buyer: Address, nonce: bigint, signature: Hex) {
-  const chain = config.mode === "local" ? localChain : testnetChain;
-  return ["kanis", chain.id, config.contract, config.deal, buyer, nonce, signature].join(":");
-}
-
-export function unpackVoucher(config: ChainConfig, payload: string) {
-  const [scheme, chain, address, deal, buyer, rawNonce, signature, extra] = payload.trim().split(":");
-  const expected = config.mode === "local" ? localChain : testnetChain;
-  if (extra !== undefined || scheme !== "kanis" || chain !== String(expected.id) || !address ||
-      address.toLowerCase() !== config.contract.toLowerCase() || deal !== config.deal ||
-      !buyer || !isAddress(buyer) || !rawNonce || !/^\d{1,78}$/.test(rawNonce) ||
-      !signature || !isHex(signature, { strict: true }) || !/^0x[0-9a-fA-F]{130}$/.test(signature)) {
-    throw new Error("Bu fırsata ait geçerli bir kupon gir.");
+export async function writeMarket<Name extends MutableName>(
+  client: MarketClient,
+  address: Address,
+  account: LocalAccount,
+  functionName: Name,
+  args: ContractFunctionArgs<typeof marketAbi, "nonpayable" | "payable", Name>,
+  value?: bigint,
+) {
+  if (await client.getChainId() !== client.chain.id) throw new Error("RPC beklenen test ağına bağlı değil.");
+  const data = encodeFunctionData({ abi: marketAbi, functionName, args } as EncodeFunctionDataParameters<typeof marketAbi>);
+  const wallet = createWalletClient({ account, chain: client.chain, transport: http(client.transport.url, { retryCount: 0 }) });
+  const estimate = await client.estimateGas({ account, to: address, data, value });
+  const gas = (estimate * 110n + 99n) / 100n;
+  const [fees, balance] = await Promise.all([
+    client.estimateFeesPerGas(), client.getBalance({ address: account.address }),
+  ]);
+  if (balance < gas * fees.maxFeePerGas + (value ?? 0n)) {
+    throw new Error("Test cüzdanı işlem tutarı ve azami ağ ücreti için yetersiz.");
   }
-  const nonce = BigInt(rawNonce);
-  if (nonce >= 1n << 256n) throw new Error("Geçersiz kupon numarası.");
-  return { buyer: getAddress(buyer), nonce, signature };
+  const started = performance.now();
+  const hash = await wallet.sendTransaction({ chain: client.chain, to: address, data, value, gas, ...fees });
+  const receipt = await client.waitForTransactionReceipt({ hash, timeout: 45_000 });
+  if (receipt.status !== "success") throw new Error(`İşlem zincirde geri döndü (${hash}).`);
+  const chargedGas = client.chain.id === monadTestnet.id ? gas : receipt.gasUsed;
+  return { hash, blockNumber: receipt.blockNumber, latencyMs: Math.round(performance.now() - started), feeWei: chargedGas * receipt.effectiveGasPrice, receipt };
 }

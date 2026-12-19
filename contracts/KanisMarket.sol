@@ -1,254 +1,294 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity ^0.8.24;
 
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
+/// @title Kaniş Market
+/// @notice A native-MON group purchase escrow with a reverse auction and signed vouchers.
+/// @dev Buyers write only their position and one of sixteen shard counters during joining.
 contract KanisMarket is EIP712("KanisMarket", "1"), ReentrancyGuard {
-    uint8 public constant SHARDS = 16;
-    bytes32 private constant VOUCHER = keccak256("Voucher(uint256 dealId,address buyer,uint256 nonce)");
+    using ECDSA for bytes32;
 
-    enum Phase { Open, Auction, Settled, Cancelled }
+    uint8 public constant SHARD_COUNT = 16;
+    uint16 public constant BOND_BPS = 1_500; // 15% of the bid price
+    bytes32 public constant VOUCHER_TYPEHASH = keccak256("Voucher(uint256 dealId,address buyer,uint256 nonce)");
 
-    struct Terms {
-        uint128 ceiling;
-        uint128 decrement;
-        uint32 minimumBuyers;
-        uint32 joinSeconds;
-        uint32 bidSeconds;
-        uint32 deliverySeconds;
-    }
+    enum Status { OPEN, AUCTION, SETTLED, CANCELLED }
 
     struct Deal {
-        Terms terms;
         address creator;
-        address merchant;
-        uint128 price;
-        uint64 joinUntil;
-        uint64 bidUntil;
-        uint64 deliverUntil;
-        uint32 buyers;
-        uint32 delivered;
-        Phase phase;
-        bool bondPaid;
+        uint256 maxUnitPrice;
+        uint256 minBidStep;
+        uint32 minBuyers;
+        uint32 auctionDuration;
+        uint32 joinDuration;
+        uint32 redeemDuration;
+        uint64 joinDeadline;
+        uint64 auctionEnd;
+        uint64 redeemDeadline;
+        uint32 lockedBuyers;
+        uint32 redeemedCount;
+        uint32 defaultClaimedCount;
+        uint256 bondDistributed;
+        address winningMerchant;
+        uint256 winningPrice;
+        uint256 winningBond;
+        uint32 bidCount;
+        bool winnerBondWithdrawn;
+        Status status;
     }
 
-    struct Position {
-        bool joined;
-        bool rebated;
+    struct BuyerPosition {
+        uint256 deposited;
+        bool rebateClaimed;
         bool redeemed;
-        bool refunded;
+        bool defaultClaimed;
+        bool cancelledRefundClaimed;
     }
 
-    uint256 public dealCount;
-    mapping(uint256 id => Deal) private pools;
-    mapping(uint256 id => uint32[SHARDS]) private counts;
-    mapping(uint256 id => mapping(address buyer => Position)) public positions;
-    mapping(address account => uint256) public credit;
+    uint256 private _dealCount;
+    mapping(uint256 => Deal) public deals;
+    mapping(uint256 => mapping(address => BuyerPosition)) public positions;
+    mapping(uint256 => mapping(uint8 => uint32)) public shardCounts;
+    mapping(address => uint256) public pendingWithdrawals;
 
-    event DealCreated(uint256 indexed id, address indexed creator, uint128 ceiling, uint32 minimumBuyers);
-    event BuyerJoined(uint256 indexed id, address indexed buyer, uint8 indexed shard);
-    event AuctionStarted(uint256 indexed id, uint32 buyers, uint64 bidUntil);
-    event BidPlaced(uint256 indexed id, address indexed merchant, uint128 price, uint256 bond);
-    event AuctionClosed(uint256 indexed id, Phase phase, address indexed merchant, uint128 price);
-    event RebatePaid(uint256 indexed id, address indexed buyer, uint256 amount);
-    event VoucherRedeemed(uint256 indexed id, address indexed buyer, address indexed merchant, uint128 price);
-    event DepositRefunded(uint256 indexed id, address indexed buyer, uint256 amount, uint256 bondShare);
-    event BondReleased(uint256 indexed id, address indexed merchant, uint256 amount);
-    event CreditWithdrawn(address indexed account, address indexed recipient, uint256 amount);
+    event DealCreated(uint256 indexed dealId, address indexed creator, uint256 maxUnitPrice, uint32 minBuyers);
+    event BuyerJoined(uint256 indexed dealId, address indexed buyer, uint8 indexed shard, uint256 amount);
+    event AuctionStarted(uint256 indexed dealId, uint32 buyerCount, uint64 auctionEnd);
+    event ReverseBidPlaced(uint256 indexed dealId, address indexed merchant, uint256 unitPrice, uint256 bond);
+    event AuctionFinalized(uint256 indexed dealId, Status status, address indexed winner, uint256 winningPrice);
+    event VoucherRedeemed(uint256 indexed dealId, address indexed buyer, address indexed merchant, uint256 price);
+    event RebateClaimed(uint256 indexed dealId, address indexed buyer, uint256 amount);
+    event DefaultRefundClaimed(uint256 indexed dealId, address indexed buyer, uint256 refund, uint256 bondShare);
+    event CancelledRefundClaimed(uint256 indexed dealId, address indexed buyer, uint256 amount);
+    event PendingWithdrawn(address indexed account, uint256 amount);
+    event WinnerBondWithdrawn(uint256 indexed dealId, address indexed merchant, uint256 amount);
 
-    error InvalidTerms();
     error UnknownDeal();
-    error Unavailable();
+    error WrongStatus();
+    error InvalidParameter();
     error Unauthorized();
-    error InvalidAmount();
-    error InvalidVoucher();
-    error EmptyPool();
-    error NothingDue();
+    error AlreadyJoined();
+    error NotJoined();
+    error WrongValue();
+    error TooEarly();
+    error TooFewBuyers();
+    error PriceNotLowerEnough();
+    error InvalidSignature();
+    error AlreadyClaimed();
+    error NothingToClaim();
     error TransferFailed();
 
-    function createDeal(Terms calldata terms) external returns (uint256 id) {
-        if (
-            terms.decrement == 0 || terms.decrement >= terms.ceiling ||
-            bondPerBuyer(terms.ceiling - terms.decrement) == 0 || terms.minimumBuyers == 0 ||
-            terms.joinSeconds == 0 || terms.bidSeconds == 0 || terms.deliverySeconds == 0
-        ) revert InvalidTerms();
-
-        id = ++dealCount;
-        Deal storage pool = pools[id];
-        pool.terms = terms;
-        pool.creator = msg.sender;
-        pool.price = terms.ceiling;
-        pool.joinUntil = uint64(block.timestamp + terms.joinSeconds);
-        emit DealCreated(id, msg.sender, terms.ceiling, terms.minimumBuyers);
+    modifier existing(uint256 dealId) {
+        if (dealId == 0 || dealId > _dealCount) revert UnknownDeal();
+        _;
     }
 
-    function getDeal(uint256 id) external view returns (Deal memory) {
-        return _pool(id);
+    function dealCount() external view returns (uint256) { return _dealCount; }
+
+    function getDeal(uint256 dealId) external view existing(dealId) returns (Deal memory) {
+        return deals[dealId];
     }
 
-    function getShards(uint256 id) external view returns (uint32[SHARDS] memory) {
-        _pool(id);
-        return counts[id];
+    function getShardCount(uint256 dealId, uint8 shard) external view existing(dealId) returns (uint32) {
+        if (shard >= SHARD_COUNT) revert InvalidParameter();
+        return shardCounts[dealId][shard];
     }
 
-    function join(uint256 id) external payable {
-        Deal storage pool = _pool(id);
-        Position storage buyer = positions[id][msg.sender];
-        if (pool.phase != Phase.Open || block.timestamp > pool.joinUntil || buyer.joined) revert Unavailable();
-        if (msg.value != pool.terms.ceiling) revert InvalidAmount();
-
-        uint8 shard = uint8(uint160(msg.sender) % SHARDS);
-        buyer.joined = true;
-        counts[id][shard]++;
-        emit BuyerJoined(id, msg.sender, shard);
+    function getPosition(uint256 dealId, address buyer) external view existing(dealId) returns (BuyerPosition memory) {
+        return positions[dealId][buyer];
     }
 
-    function start(uint256 id) external {
-        Deal storage pool = _pool(id);
-        if (pool.phase != Phase.Open) revert Unavailable();
-        if (block.timestamp <= pool.joinUntil && msg.sender != pool.creator) revert Unauthorized();
-
-        uint32 buyers = _total(id);
-        if (buyers < pool.terms.minimumBuyers) revert EmptyPool();
-        pool.buyers = buyers;
-        pool.phase = Phase.Auction;
-        pool.bidUntil = uint64(block.timestamp + pool.terms.bidSeconds);
-        emit AuctionStarted(id, buyers, pool.bidUntil);
-    }
-
-    function cancel(uint256 id) external {
-        Deal storage pool = _pool(id);
-        if (pool.phase != Phase.Open || block.timestamp <= pool.joinUntil || _total(id) >= pool.terms.minimumBuyers) {
-            revert Unavailable();
+    function createDeal(
+        uint256 maxUnitPrice,
+        uint256 minBidStep,
+        uint32 minBuyers,
+        uint32 auctionDuration,
+        uint32 joinDuration,
+        uint32 redeemDuration
+    ) external returns (uint256 dealId) {
+        if (maxUnitPrice > type(uint128).max || minBidStep == 0 || minBidStep >= maxUnitPrice
+            || _bondFor(maxUnitPrice - minBidStep) == 0 || minBuyers == 0
+            || auctionDuration == 0 || joinDuration == 0 || redeemDuration == 0) {
+            revert InvalidParameter();
         }
-        _finish(id, pool);
+        dealId = ++_dealCount;
+        Deal storage d = deals[dealId];
+        d.creator = msg.sender;
+        d.maxUnitPrice = maxUnitPrice;
+        d.minBidStep = minBidStep;
+        d.minBuyers = minBuyers;
+        d.auctionDuration = auctionDuration;
+        d.joinDuration = joinDuration;
+        d.redeemDuration = redeemDuration;
+        d.joinDeadline = uint64(block.timestamp + joinDuration);
+        d.status = Status.OPEN;
+        emit DealCreated(dealId, msg.sender, maxUnitPrice, minBuyers);
     }
 
-    function bid(uint256 id, uint128 price) external payable {
-        Deal storage pool = _pool(id);
-        if (pool.phase != Phase.Auction || block.timestamp > pool.bidUntil) revert Unavailable();
-        if (msg.sender == pool.merchant) revert Unauthorized();
-        if (price >= pool.price || pool.price - price < pool.terms.decrement) revert InvalidAmount();
-
-        uint256 bond = bondPerBuyer(price) * pool.buyers;
-        if (bond == 0 || msg.value != bond) revert InvalidAmount();
-        if (pool.merchant != address(0)) {
-            credit[pool.merchant] += bondPerBuyer(pool.price) * pool.buyers;
-        }
-        pool.merchant = msg.sender;
-        pool.price = price;
-        emit BidPlaced(id, msg.sender, price, bond);
+    function joinDeal(uint256 dealId) external payable existing(dealId) {
+        Deal storage d = deals[dealId];
+        if (d.status != Status.OPEN || block.timestamp > d.joinDeadline) revert WrongStatus();
+        BuyerPosition storage p = positions[dealId][msg.sender];
+        if (p.deposited != 0) revert AlreadyJoined();
+        if (msg.value != d.maxUnitPrice) revert WrongValue();
+        uint8 shard = uint8(uint160(msg.sender) % SHARD_COUNT);
+        p.deposited = msg.value;
+        shardCounts[dealId][shard] += 1;
+        emit BuyerJoined(dealId, msg.sender, shard, msg.value);
     }
 
-    function close(uint256 id) external {
-        Deal storage pool = _pool(id);
-        if (pool.phase != Phase.Auction || block.timestamp <= pool.bidUntil) revert Unavailable();
-        _finish(id, pool);
+    function startAuction(uint256 dealId) external existing(dealId) {
+        Deal storage d = deals[dealId];
+        if (d.status != Status.OPEN) revert WrongStatus();
+        if (block.timestamp <= d.joinDeadline && msg.sender != d.creator) revert Unauthorized();
+        uint32 total;
+        for (uint8 i; i < SHARD_COUNT; ++i) total += shardCounts[dealId][i];
+        if (total < d.minBuyers) revert TooFewBuyers();
+        d.lockedBuyers = total;
+        d.auctionEnd = uint64(block.timestamp + d.auctionDuration);
+        d.status = Status.AUCTION;
+        emit AuctionStarted(dealId, total, d.auctionEnd);
     }
 
-    function rebate(uint256 id) external nonReentrant {
-        Deal storage pool = _pool(id);
-        Position storage buyer = positions[id][msg.sender];
-        if (
-            pool.phase != Phase.Settled || block.timestamp > pool.deliverUntil ||
-            !buyer.joined || buyer.rebated || buyer.redeemed || buyer.refunded
-        ) revert NothingDue();
-
-        buyer.rebated = true;
-        uint256 amount = pool.terms.ceiling - pool.price;
-        _payOrCredit(msg.sender, amount);
-        emit RebatePaid(id, msg.sender, amount);
+    function cancelExpiredDeal(uint256 dealId) external existing(dealId) {
+        Deal storage d = deals[dealId];
+        if (d.status != Status.OPEN || block.timestamp <= d.joinDeadline) revert WrongStatus();
+        uint32 total;
+        for (uint8 i; i < SHARD_COUNT; ++i) total += shardCounts[dealId][i];
+        if (total >= d.minBuyers) revert WrongStatus();
+        d.status = Status.CANCELLED;
+        emit AuctionFinalized(dealId, Status.CANCELLED, address(0), 0);
     }
 
-    function redeem(uint256 id, address buyerAddress, uint256 nonce, bytes calldata signature) external nonReentrant {
-        Deal storage pool = _pool(id);
-        Position storage buyer = positions[id][buyerAddress];
-        if (pool.phase != Phase.Settled || block.timestamp > pool.deliverUntil || msg.sender != pool.merchant) revert Unauthorized();
-        if (!buyer.joined || buyer.redeemed || buyer.refunded) revert InvalidVoucher();
-        if (ECDSA.recover(voucherDigest(id, buyerAddress, nonce), signature) != buyerAddress) revert InvalidVoucher();
-
-        uint256 change = buyer.rebated ? 0 : pool.terms.ceiling - pool.price;
-        buyer.redeemed = true;
-        buyer.rebated = true;
-        pool.delivered++;
-        _payOrCredit(pool.merchant, pool.price);
-        if (change != 0) {
-            _payOrCredit(buyerAddress, change);
-            emit RebatePaid(id, buyerAddress, change);
-        }
-        emit VoucherRedeemed(id, buyerAddress, pool.merchant, pool.price);
+    function bidLower(uint256 dealId, uint256 newUnitPrice) external payable existing(dealId) {
+        Deal storage d = deals[dealId];
+        if (d.status != Status.AUCTION || block.timestamp > d.auctionEnd) revert WrongStatus();
+        uint256 current = d.bidCount == 0 ? d.maxUnitPrice : d.winningPrice;
+        if (newUnitPrice == 0 || newUnitPrice > current || current - newUnitPrice < d.minBidStep) revert PriceNotLowerEnough();
+        uint256 bond = _bondFor(newUnitPrice) * d.lockedBuyers;
+        if (bond == 0 || msg.value != bond) revert WrongValue();
+        if (msg.sender == d.winningMerchant) revert Unauthorized();
+        if (d.winningMerchant != address(0)) pendingWithdrawals[d.winningMerchant] += d.winningBond;
+        d.winningMerchant = msg.sender;
+        d.winningPrice = newUnitPrice;
+        d.winningBond = bond;
+        d.bidCount += 1;
+        emit ReverseBidPlaced(dealId, msg.sender, newUnitPrice, bond);
     }
 
-    function refund(uint256 id) external nonReentrant {
-        Deal storage pool = _pool(id);
-        Position storage buyer = positions[id][msg.sender];
-        if (!buyer.joined || buyer.redeemed || buyer.refunded) revert NothingDue();
-
-        uint256 deposit = pool.terms.ceiling;
-        uint256 share;
-        if (pool.phase == Phase.Settled && block.timestamp > pool.deliverUntil) {
-            if (buyer.rebated) deposit = pool.price;
-            share = bondPerBuyer(pool.price);
-        } else if (pool.phase != Phase.Cancelled) revert Unavailable();
-
-        buyer.refunded = true;
-        _payOrCredit(msg.sender, deposit + share);
-        emit DepositRefunded(id, msg.sender, deposit, share);
-    }
-
-    function releaseBond(uint256 id) external nonReentrant {
-        Deal storage pool = _pool(id);
-        if (pool.phase != Phase.Settled || msg.sender != pool.merchant) revert Unauthorized();
-        if (pool.bondPaid || pool.delivered == 0) revert NothingDue();
-        if (pool.delivered != pool.buyers && block.timestamp <= pool.deliverUntil) revert Unavailable();
-
-        pool.bondPaid = true;
-        uint256 amount = bondPerBuyer(pool.price) * pool.delivered;
-        _payOrCredit(msg.sender, amount);
-        emit BondReleased(id, msg.sender, amount);
-    }
-
-    function withdraw(address payable recipient) external nonReentrant {
-        uint256 amount = credit[msg.sender];
-        if (amount == 0) revert NothingDue();
-        if (recipient == address(0) || recipient == address(this)) revert Unauthorized();
-        credit[msg.sender] = 0;
-        (bool paid,) = recipient.call{value: amount}("");
-        if (!paid) revert TransferFailed();
-        emit CreditWithdrawn(msg.sender, recipient, amount);
-    }
-
-    function voucherDigest(uint256 id, address buyer, uint256 nonce) public view returns (bytes32) {
-        return _hashTypedDataV4(keccak256(abi.encode(VOUCHER, id, buyer, nonce)));
-    }
-
-    function bondPerBuyer(uint128 price) public pure returns (uint256) {
-        return uint256(price) * 15 / 100;
-    }
-
-    function _finish(uint256 id, Deal storage pool) private {
-        if (pool.merchant == address(0)) {
-            pool.phase = Phase.Cancelled;
+    function finalizeAuction(uint256 dealId) external existing(dealId) {
+        Deal storage d = deals[dealId];
+        if (d.status != Status.AUCTION || block.timestamp <= d.auctionEnd) revert TooEarly();
+        if (d.winningMerchant == address(0)) {
+            d.status = Status.CANCELLED;
+            emit AuctionFinalized(dealId, Status.CANCELLED, address(0), 0);
         } else {
-            pool.phase = Phase.Settled;
-            pool.deliverUntil = uint64(block.timestamp + pool.terms.deliverySeconds);
+            d.status = Status.SETTLED;
+            d.redeemDeadline = uint64(block.timestamp + d.redeemDuration);
+            emit AuctionFinalized(dealId, Status.SETTLED, d.winningMerchant, d.winningPrice);
         }
-        emit AuctionClosed(id, pool.phase, pool.merchant, pool.price);
     }
 
-    function _pool(uint256 id) private view returns (Deal storage pool) {
-        pool = pools[id];
-        if (pool.creator == address(0)) revert UnknownDeal();
+    function claimRebate(uint256 dealId) external nonReentrant existing(dealId) {
+        Deal storage d = deals[dealId];
+        BuyerPosition storage p = positions[dealId][msg.sender];
+        if (d.status != Status.SETTLED || p.deposited == 0 || p.rebateClaimed || p.redeemed || p.defaultClaimed) {
+            revert NothingToClaim();
+        }
+        uint256 amount = d.maxUnitPrice - d.winningPrice;
+        p.rebateClaimed = true;
+        _payOrCredit(msg.sender, amount);
+        emit RebateClaimed(dealId, msg.sender, amount);
     }
 
-    function _total(uint256 id) private view returns (uint32 total) {
-        for (uint8 shard; shard < SHARDS; shard++) total += counts[id][shard];
+    function redeemVoucher(uint256 dealId, address buyer, uint256 nonce, bytes calldata signature)
+        external nonReentrant existing(dealId)
+    {
+        Deal storage d = deals[dealId];
+        BuyerPosition storage p = positions[dealId][buyer];
+        if (d.status != Status.SETTLED || block.timestamp > d.redeemDeadline || msg.sender != d.winningMerchant || p.deposited == 0 || p.redeemed || p.defaultClaimed) revert Unauthorized();
+        bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(VOUCHER_TYPEHASH, dealId, buyer, nonce)));
+        if (digest.recover(signature) != buyer) revert InvalidSignature();
+        p.redeemed = true;
+        d.redeemedCount += 1;
+        uint256 rebate = p.rebateClaimed ? 0 : d.maxUnitPrice - d.winningPrice;
+        if (rebate != 0) p.rebateClaimed = true;
+        _payOrCredit(d.winningMerchant, d.winningPrice);
+        if (rebate != 0) _payOrCredit(buyer, rebate);
+        emit VoucherRedeemed(dealId, buyer, d.winningMerchant, d.winningPrice);
     }
 
-    function _payOrCredit(address recipient, uint256 amount) private {
-        (bool paid,) = payable(recipient).call{value: amount, gas: 30_000}("");
-        if (!paid) credit[recipient] += amount;
+    function claimCancelledRefund(uint256 dealId) external nonReentrant existing(dealId) {
+        Deal storage d = deals[dealId];
+        BuyerPosition storage p = positions[dealId][msg.sender];
+        if (d.status != Status.CANCELLED || p.deposited == 0 || p.cancelledRefundClaimed) revert NothingToClaim();
+        p.cancelledRefundClaimed = true;
+        _payOrCredit(msg.sender, p.deposited);
+        emit CancelledRefundClaimed(dealId, msg.sender, p.deposited);
+    }
+
+    function claimDefaultRefund(uint256 dealId) external nonReentrant existing(dealId) {
+        Deal storage d = deals[dealId];
+        BuyerPosition storage p = positions[dealId][msg.sender];
+        if (d.status != Status.SETTLED || block.timestamp <= d.redeemDeadline || p.deposited == 0 || p.redeemed || p.defaultClaimed) revert NothingToClaim();
+        // Each unredeemed buyer can claim its original slice of the group bond.
+        uint256 bondShare = d.winningBond / d.lockedBuyers;
+        uint256 rebateAlreadyPaid = p.rebateClaimed ? d.maxUnitPrice - d.winningPrice : 0;
+        uint256 refund = p.deposited - rebateAlreadyPaid;
+        p.defaultClaimed = true;
+        d.defaultClaimedCount += 1;
+        d.bondDistributed += bondShare;
+        _payOrCredit(msg.sender, refund + bondShare);
+        emit DefaultRefundClaimed(dealId, msg.sender, refund, bondShare);
+    }
+
+    function withdrawWinnerBond(uint256 dealId) external nonReentrant existing(dealId) {
+        Deal storage d = deals[dealId];
+        if (d.status != Status.SETTLED || msg.sender != d.winningMerchant) revert Unauthorized();
+        if (d.winnerBondWithdrawn || d.redeemedCount == 0) revert NothingToClaim();
+        if (d.redeemedCount < d.lockedBuyers && block.timestamp <= d.redeemDeadline) revert TooEarly();
+        // Leave every unused voucher's slice available regardless of claim order.
+        uint256 amount = d.winningBond / d.lockedBuyers * d.redeemedCount;
+        d.winnerBondWithdrawn = true;
+        _payOrCredit(msg.sender, amount);
+        emit WinnerBondWithdrawn(dealId, msg.sender, amount);
+    }
+
+    function withdrawPending() external nonReentrant {
+        _withdrawPending(payable(msg.sender));
+    }
+
+    function withdrawPendingTo(address payable recipient) external nonReentrant {
+        if (recipient == address(0) || recipient == address(this)) revert InvalidParameter();
+        _withdrawPending(recipient);
+    }
+
+    function _withdrawPending(address payable recipient) internal {
+        uint256 amount = pendingWithdrawals[msg.sender];
+        if (amount == 0) revert NothingToClaim();
+        pendingWithdrawals[msg.sender] = 0;
+        _pay(recipient, amount);
+        emit PendingWithdrawn(msg.sender, amount);
+    }
+
+    function voucherDigest(uint256 dealId, address buyer, uint256 nonce) external view returns (bytes32) {
+        return _hashTypedDataV4(keccak256(abi.encode(VOUCHER_TYPEHASH, dealId, buyer, nonce)));
+    }
+
+    function bondFor(uint256 unitPrice) external pure returns (uint256) { return _bondFor(unitPrice); }
+
+    function _bondFor(uint256 unitPrice) internal pure returns (uint256) { return unitPrice * BOND_BPS / 10_000; }
+
+    function _pay(address to, uint256 amount) internal {
+        (bool ok,) = to.call{value: amount}("");
+        if (!ok) revert TransferFailed();
+    }
+
+    function _payOrCredit(address to, uint256 amount) internal {
+        (bool ok,) = to.call{value: amount, gas: 30_000}("");
+        if (!ok) pendingWithdrawals[to] += amount;
     }
 }

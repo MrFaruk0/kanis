@@ -4,10 +4,14 @@ import "@fontsource-variable/jetbrains-mono";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Kaniş · Kayseri pazarlığı",
-  description: "Erciyes Tekir kayak paketi için ortak alım ve ters açık artırma.",
+  title: "Kaniş | Canlı ticaret pazarlığı",
+  description: "Kayseri'nin toplu alım gücünü Monad üzerinde zincire taşıyan Kaniş.",
 };
 
-export default function Layout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="tr"><body>{children}</body></html>;
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  return (
+    <html lang="tr">
+      <body>{children}</body>
+    </html>
+  );
 }

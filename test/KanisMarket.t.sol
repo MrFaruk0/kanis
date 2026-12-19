@@ -1,172 +1,242 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity ^0.8.24;
 
 import {KanisMarket} from "../contracts/KanisMarket.sol";
 
 interface Vm {
-    function addr(uint256 key) external returns (address);
-    function deal(address target, uint256 balance) external;
-    function prank(address caller) external;
-    function warp(uint256 timestamp) external;
+    function addr(uint256 privateKey) external returns (address);
+    function deal(address account, uint256 balance) external;
     function expectRevert(bytes4 selector) external;
-    function sign(uint256 key, bytes32 digest) external returns (uint8, bytes32, bytes32);
+    function prank(address caller) external;
+    function sign(uint256 privateKey, bytes32 digest) external returns (uint8, bytes32, bytes32);
+    function warp(uint256 timestamp) external;
 }
 
-contract RejectPayment {
+contract BuyerWithoutReceive {
     function join(KanisMarket market, uint256 id) external payable {
-        market.join{value: msg.value}(id);
+        market.joinDeal{value: msg.value}(id);
     }
 
-    function pull(KanisMarket market, address payable recipient) external {
-        market.withdraw(recipient);
+    function claim(KanisMarket market, uint256 id) external {
+        market.claimCancelledRefund(id);
+    }
+
+    function withdraw(KanisMarket market, address payable recipient) external {
+        market.withdrawPendingTo(recipient);
     }
 }
 
 contract KanisMarketTest {
-    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    uint256 private constant BUYER_KEY = 101;
-    address private constant SECOND = address(0xD2);
-    address private constant SELLER = address(0xE3);
-    address private constant OTHER = address(0xF4);
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    KanisMarket internal market;
+    uint256 internal aliceKey = 0xA11CE;
+    uint256 internal bobKey = 0xB0B;
+    address internal alice;
+    address internal bob;
+    address internal merchant = address(0xCAFE);
 
-    KanisMarket private market;
-    address private buyer;
-    uint256 private id;
+    function assertEq(uint256 actual, uint256 expected) internal pure {
+        require(actual == expected, "values differ");
+    }
 
-    function setUp() external {
+    function setUp() public {
         market = new KanisMarket();
-        buyer = vm.addr(BUYER_KEY);
-        vm.deal(buyer, 100_000);
-        vm.deal(SECOND, 100_000);
-        vm.deal(SELLER, 100_000);
-        vm.deal(OTHER, 100_000);
-        vm.deal(address(this), 100_000);
-        id = market.createDeal(KanisMarket.Terms(1000, 20, 2, 60, 20, 100));
+        alice = vm.addr(aliceKey);
+        bob = vm.addr(bobKey);
+        vm.deal(alice, 10 ether);
+        vm.deal(bob, 10 ether);
+        vm.deal(merchant, 10 ether);
     }
 
-    function testJoinsUseShardsAndRejectDuplicates() external {
-        _join(buyer);
-        uint32[16] memory shards = market.getShards(id);
-        require(shards[uint160(buyer) % 16] == 1, "wrong shard");
-        vm.expectRevert(KanisMarket.Unavailable.selector);
-        vm.prank(buyer);
-        market.join{value: 1000}(id);
+    function _create() internal returns (uint256 id) {
+        id = market.createDeal(1 ether, 0.1 ether, 2, 10, 100, 100);
     }
 
-    function testBidUsesGroupBondAndCreditsOutbidMerchant() external {
-        _openAuction();
-        vm.expectRevert(KanisMarket.InvalidAmount.selector);
-        _bid(SELLER, 900, 135);
-        _bid(SELLER, 900, 270);
-        _bid(OTHER, 710, 212);
-        require(market.credit(SELLER) == 270, "wrong seller credit");
-        uint256 before = SELLER.balance;
-        vm.prank(SELLER);
-        market.withdraw(payable(SELLER));
-        require(SELLER.balance == before + 270, "lost credit");
+    function _openAuction(uint256 id) internal {
+        vm.prank(alice);
+        market.joinDeal{value: 1 ether}(id);
+        vm.prank(bob);
+        market.joinDeal{value: 1 ether}(id);
+        market.startAuction(id);
     }
 
-    function testSignedVoucherPaysOnceAndIncludesUnclaimedRebate() external {
-        _settle();
-        uint256 buyerBefore = buyer.balance;
-        uint256 sellerBefore = SELLER.balance;
-        bytes memory signature = _signature(0);
-        vm.prank(SELLER);
-        market.redeem(id, buyer, 0, signature);
-        require(buyer.balance == buyerBefore + 290, "missing rebate");
-        require(SELLER.balance == sellerBefore + 710, "missing proceeds");
-        vm.expectRevert(KanisMarket.InvalidVoucher.selector);
-        vm.prank(SELLER);
-        market.redeem(id, buyer, 0, signature);
+    function testJoinUsesShardCountersAndAuctionSettles() public {
+        uint256 id = _create();
+        _openAuction(id);
+        KanisMarket.Deal memory deal = market.getDeal(id);
+        assertEq(deal.lockedBuyers, 2);
+        assertEq(market.shardCounts(id, uint8(uint160(alice) % 16)), 1);
+        vm.prank(merchant);
+        market.bidLower{value: 0.27 ether}(id, 0.9 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
+        deal = market.getDeal(id);
+        assertEq(uint8(deal.status), uint8(KanisMarket.Status.SETTLED));
     }
 
-    function testCannotRedeemMismatchedVoucher() external {
-        _settle();
-        bytes memory signature = _signature(0);
-        vm.expectRevert(KanisMarket.InvalidVoucher.selector);
-        vm.prank(SELLER);
-        market.redeem(id, buyer, 1, signature);
+    function testVoucherRedeemReturnsRebateAndPaysMerchant() public {
+        uint256 id = _create();
+        _openAuction(id);
+        vm.prank(merchant);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
+
+        uint256 beforeMerchant = merchant.balance;
+        bytes32 digest = market.voucherDigest(id, alice, 7);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, digest);
+        vm.prank(merchant);
+        market.redeemVoucher(id, alice, 7, abi.encodePacked(r, s, v));
+        assertEq(merchant.balance, beforeMerchant + 0.8 ether);
+        assertEq(alice.balance, 10 ether - 1 ether + 0.2 ether);
+        KanisMarket.BuyerPosition memory position = market.getPosition(id, alice);
+        require(position.redeemed, "voucher unspent");
     }
 
-    function testDefaultSubtractsPaidRebateAndReturnsOnlyUndeliveredBond() external {
-        _settle();
-        vm.prank(SECOND);
-        market.rebate(id);
-        bytes memory signature = _signature(0);
-        vm.prank(SELLER);
-        market.redeem(id, buyer, 0, signature);
-        vm.warp(market.getDeal(id).deliverUntil + 1);
+    function testDefaultRefundDistributesWinningBondToRemainingBuyer() public {
+        uint256 id = _create();
+        _openAuction(id);
+        vm.prank(merchant);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
 
-        uint256 sellerBefore = SELLER.balance;
-        vm.prank(SELLER);
-        market.releaseBond(id);
-        require(SELLER.balance == sellerBefore + 106, "wrong earned bond");
-
-        uint256 buyerBefore = SECOND.balance;
-        vm.prank(SECOND);
-        market.refund(id);
-        require(SECOND.balance == buyerBefore + 710 + 106, "wrong default refund");
-        require(address(market).balance == 0, "stranded escrow");
+        bytes32 digest = market.voucherDigest(id, alice, 9);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, digest);
+        vm.prank(merchant);
+        market.redeemVoucher(id, alice, 9, abi.encodePacked(r, s, v));
+        uint256 beforeBob = bob.balance;
+        vm.warp(block.timestamp + 101);
+        vm.prank(bob);
+        market.claimDefaultRefund(id);
+        assertEq(bob.balance, beforeBob + 1 ether + 0.12 ether);
+        KanisMarket.Deal memory deal = market.getDeal(id);
+        assertEq(deal.bondDistributed, 0.12 ether);
     }
 
-    function testMissedThresholdRefundsDeposit() external {
-        _join(buyer);
-        vm.warp(market.getDeal(id).joinUntil + 1);
-        market.cancel(id);
-        vm.prank(buyer);
-        market.refund(id);
-        require(buyer.balance == 100_000, "incorrect refund");
+    function testRedeemIsClosedOnceDefaultWindowStarts() public {
+        uint256 id = _create();
+        _openAuction(id);
+        vm.prank(merchant);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
+        vm.warp(block.timestamp + 101);
+        bytes32 digest = market.voucherDigest(id, alice, 10);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, digest);
+        vm.prank(merchant);
+        vm.expectRevert(KanisMarket.Unauthorized.selector);
+        market.redeemVoucher(id, alice, 10, abi.encodePacked(r, s, v));
     }
 
-    function testQualifiedPoolCanStartAfterJoinDeadline() external {
-        _join(buyer);
-        _join(SECOND);
-        vm.warp(market.getDeal(id).joinUntil + 1);
-        vm.prank(OTHER);
-        market.start(id);
-        require(market.getDeal(id).phase == KanisMarket.Phase.Auction, "auction did not start");
+    function testOutbidBondIsPullWithdrawable() public {
+        uint256 id = _create();
+        _openAuction(id);
+        address second = address(0xBEEF);
+        vm.deal(second, 2 ether);
+        vm.prank(merchant);
+        market.bidLower{value: 0.27 ether}(id, 0.9 ether);
+        vm.prank(second);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        uint256 before = merchant.balance;
+        vm.prank(merchant);
+        market.withdrawPending();
+        assertEq(merchant.balance, before + 0.27 ether);
     }
 
-    function testRejectedPayoutCanBeWithdrawnToAnotherAddress() external {
-        RejectPayment wallet = new RejectPayment();
-        wallet.join{value: 1000}(market, id);
-        _join(buyer);
-        market.start(id);
-        vm.warp(market.getDeal(id).bidUntil + 1);
-        market.close(id);
-        vm.prank(address(wallet));
-        market.refund(id);
-        require(market.credit(address(wallet)) == 1000, "missing fallback credit");
-        uint256 before = buyer.balance;
-        wallet.pull(market, payable(buyer));
-        require(buyer.balance == before + 1000, "withdraw did not pay recipient");
+    function testExpiredOpenDealCanBeCancelledAndRefunded() public {
+        uint256 id = _create();
+        vm.prank(alice);
+        market.joinDeal{value: 1 ether}(id);
+        vm.warp(block.timestamp + 101);
+        market.cancelExpiredDeal(id);
+        uint256 before = alice.balance;
+        vm.prank(alice);
+        market.claimCancelledRefund(id);
+        assertEq(alice.balance, before + 1 ether);
     }
 
-    function _signature(uint256 nonce) private returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(BUYER_KEY, market.voucherDigest(id, buyer, nonce));
-        return abi.encodePacked(r, s, v);
+    function testQualifiedPoolCanStartAfterJoinDeadline() public {
+        uint256 id = _create();
+        vm.prank(alice);
+        market.joinDeal{value: 1 ether}(id);
+        vm.prank(bob);
+        market.joinDeal{value: 1 ether}(id);
+        vm.warp(block.timestamp + 101);
+        market.startAuction(id);
+        KanisMarket.Deal memory deal = market.getDeal(id);
+        assertEq(uint8(deal.status), uint8(KanisMarket.Status.AUCTION));
     }
 
-    function _join(address account) private {
-        vm.prank(account);
-        market.join{value: 1000}(id);
+    function testDefaultRefundDoesNotDoublePayClaimedRebate() public {
+        uint256 id = _create();
+        _openAuction(id);
+        vm.prank(merchant);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
+        vm.prank(bob);
+        market.claimRebate(id);
+        uint256 beforeBob = bob.balance;
+        vm.warp(block.timestamp + 101);
+        vm.prank(bob);
+        market.claimDefaultRefund(id);
+        assertEq(bob.balance, beforeBob + 0.8 ether + 0.12 ether);
     }
 
-    function _bid(address account, uint128 price, uint256 bond) private {
-        vm.prank(account);
-        market.bid{value: bond}(id, price);
+    function testMerchantCanRecoverRedeemedShareBeforeDefaultClaim() public {
+        uint256 id = _create();
+        _openAuction(id);
+        vm.prank(merchant);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
+        bytes32 digest = market.voucherDigest(id, alice, 9);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, digest);
+        vm.prank(merchant);
+        market.redeemVoucher(id, alice, 9, abi.encodePacked(r, s, v));
+        vm.warp(block.timestamp + 101);
+        uint256 beforeMerchant = merchant.balance;
+        vm.prank(merchant);
+        market.withdrawWinnerBond(id);
+        assertEq(merchant.balance, beforeMerchant + 0.12 ether);
+        vm.prank(bob);
+        market.claimDefaultRefund(id);
+        vm.prank(bob);
+        vm.expectRevert(KanisMarket.NothingToClaim.selector);
+        market.claimRebate(id);
+        assertEq(address(market).balance, 0);
     }
 
-    function _openAuction() private {
-        _join(buyer);
-        _join(SECOND);
-        market.start(id);
+    function testVoucherCannotBeReplayed() public {
+        uint256 id = _create();
+        _openAuction(id);
+        vm.prank(merchant);
+        market.bidLower{value: 0.24 ether}(id, 0.8 ether);
+        vm.warp(block.timestamp + 11);
+        market.finalizeAuction(id);
+        bytes32 digest = market.voucherDigest(id, alice, 7);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, digest);
+        bytes memory signature = abi.encodePacked(r, s, v);
+        vm.prank(merchant);
+        market.redeemVoucher(id, alice, 7, signature);
+        vm.prank(merchant);
+        vm.expectRevert(KanisMarket.Unauthorized.selector);
+        market.redeemVoucher(id, alice, 7, signature);
     }
 
-    function _settle() private {
-        _openAuction();
-        _bid(SELLER, 710, 212);
-        vm.warp(market.getDeal(id).bidUntil + 1);
-        market.close(id);
+    function testRefundCanBeRedirectedIfBuyerDoesNotAcceptNativeTransfer() public {
+        uint256 id = _create();
+        BuyerWithoutReceive buyer = new BuyerWithoutReceive();
+        vm.deal(address(this), 1 ether);
+        buyer.join{value: 1 ether}(market, id);
+        vm.warp(block.timestamp + 101);
+        market.cancelExpiredDeal(id);
+        buyer.claim(market, id);
+        assertEq(market.pendingWithdrawals(address(buyer)), 1 ether);
+        uint256 previous = alice.balance;
+        buyer.withdraw(market, payable(alice));
+        assertEq(alice.balance, previous + 1 ether);
+        assertEq(market.pendingWithdrawals(address(buyer)), 0);
     }
 }

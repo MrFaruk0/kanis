@@ -2,19 +2,22 @@
   "name": "kanis",
   "version": "0.1.0",
   "private": true,
-  "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
-    "typecheck": "next typegen && tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "contract:build": "node scripts/forge.mjs build",
     "contract:test": "node scripts/forge.mjs test",
     "abi": "tsx scripts/sync-abi.ts",
-    "demo:local": "tsx scripts/local-demo.ts"
+    "deploy:chain": "tsx --env-file-if-exists=.env.local scripts/deploy.ts",
+    "parallel-join": "tsx --env-file-if-exists=.env.local scripts/parallel-join.ts",
+    "merchant-agents": "tsx --env-file-if-exists=.env.local scripts/merchant-agents.ts",
+    "demo:local": "tsx scripts/local-demo.ts",
+    "prove": "tsx --env-file-if-exists=.env.local scripts/prove.ts"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "5.3.1",
