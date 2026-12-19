@@ -13,7 +13,8 @@
     "typecheck": "next typegen && tsc --noEmit",
     "contract:build": "node scripts/forge.mjs build",
     "contract:test": "node scripts/forge.mjs test",
-    "abi": "tsx scripts/sync-abi.ts"
+    "abi": "tsx scripts/sync-abi.ts",
+    "demo:local": "tsx scripts/local-demo.ts"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "5.3.1",
