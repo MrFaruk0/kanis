@@ -1,9 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDownRight, ArrowRight, ArrowUpRight, ChartLine, Check, CopySimple, QrCode, Stack } from "@phosphor-icons/react";
 import { QRCodeSVG } from "qrcode.react";
 import { usePreview } from "../lib/preview";
+import { useLive } from "../lib/live";
+import { testnetConfig, type ChainConfig } from "../lib/chain";
 import type { Market, Mode, Phase } from "../lib/market";
 
 const views = [
@@ -26,8 +28,39 @@ const mon = (n: number, market: Market) => number(n * Number(market.weiPerTl) / 
 const short = (value: string) => value.slice(0, 6) + "…" + value.slice(-4);
 
 export default function Page() {
-  const market = usePreview(true);
-  return <Marketplace market={market} />;
+  const [testnet] = useState(testnetConfig);
+  const [testnetEnabled, setTestnetEnabled] = useState(false);
+  const [local, setLocal] = useState<{ token: string; config: ChainConfig }>();
+  const [operatorError, setOperatorError] = useState("");
+  const config = local?.config ?? (testnetEnabled ? testnet : null);
+  const preview = usePreview(!config);
+  const live = useLive(config, local?.token ?? "");
+
+  useEffect(() => {
+    const fromHash = new URLSearchParams(location.hash.slice(1)).get("operator");
+    const token = fromHash ?? sessionStorage.getItem("kanis-operator");
+    if (!token) return;
+    if (fromHash) history.replaceState(null, "", location.pathname + location.search);
+    const controller = new AbortController();
+    void fetch("/api/operator", { headers: { "x-kanis-operator": token }, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Yerel operatör oturumu açılamadı.");
+        const config = await response.json() as ChainConfig;
+        sessionStorage.setItem("kanis-operator", token);
+        setLocal({ token, config });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        sessionStorage.removeItem("kanis-operator");
+        setOperatorError("Yerel operatör oturumu açılamadı.");
+      });
+    return () => controller.abort();
+  }, []);
+
+  return <Marketplace
+    market={config ? live : { ...preview, error: preview.error || operatorError }}
+    switchMode={testnet && !local ? () => setTestnetEnabled((enabled) => !enabled) : undefined}
+  />;
 }
 
 function Marketplace({ market, switchMode }: { market: Market; switchMode?: () => void }) {
